@@ -1,0 +1,99 @@
+"""crewscope run | trace | drift"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import sys
+from pathlib import Path
+
+from .drift import compare
+from .evaluate import make_records, read_jsonl, score, write_jsonl
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    from .cases import make_cases  # crewai is slow to import, so only here
+    from .crew import make_llm, run_case
+    from .tracing import CrewTracer, make_provider
+
+    logging.getLogger("crewai.llms.base_llm").setLevel(logging.ERROR)
+    out = Path(args.out)
+    cases, outcomes, llm = make_cases(args.cases, args.seed), [], make_llm(args.model)
+    provider = make_provider(out / "spans.jsonl", os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT"))
+    with CrewTracer(provider):
+        for case in cases:
+            outcome = run_case(case, llm, broken_tool=args.break_tool)
+            outcomes.append(outcome)
+            mark = "ok   " if outcome.decision == case.expected else "WRONG"
+            note = f" [guard: {outcome.guard}]" if outcome.guard else ""
+            print(f"{case.case_id} {case.kind:<20} {mark} {outcome.decision}{note}", flush=True)
+    records = make_records(cases, outcomes, read_jsonl(out / "spans.jsonl"))
+    write_jsonl(out / "records.jsonl", records)
+    summary = {"model": args.model, "seed": args.seed, "tool_broken": args.break_tool, **score(records)}
+    (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+def cmd_trace(args: argparse.Namespace) -> int:
+    spans = read_jsonl(Path(args.run) / "spans.jsonl")
+    root = next((s for s in spans if s["attributes"].get("crewscope.case_id") == args.case_id), None)
+    if root is None:
+        print(f"no trace for case {args.case_id}", file=sys.stderr)
+        return 1
+    width, total = 30, max(root["end_ns"] - root["start_ns"], 1)
+
+    def show(span: dict, depth: int) -> None:
+        start = int((span["start_ns"] - root["start_ns"]) / total * width)
+        length = max(1, round((span["end_ns"] - span["start_ns"]) / total * width))
+        bar = (" " * min(start, width - 1) + "#" * length)[:width].ljust(width)
+        a = span["attributes"]
+        tokens = (f"  {a['gen_ai.usage.input_tokens']}+{a.get('gen_ai.usage.output_tokens', 0)} tokens"
+                  if "gen_ai.usage.input_tokens" in a else "")
+        failed = "  FAILED" if span["status"] == "ERROR" else ""
+        label = "  " * depth + span["name"]
+        print(f"{label:<46}|{bar}| {(span['end_ns'] - span['start_ns']) / 1e9:6.2f}s{tokens}{failed}")
+        for child in sorted((s for s in spans if s["parent_id"] == span["span_id"]
+                             and s["trace_id"] == span["trace_id"]), key=lambda s: s["start_ns"]):
+            show(child, depth + 1)
+
+    show(root, 0)
+    return 0
+
+
+def cmd_drift(args: argparse.Namespace) -> int:
+    signals = compare(*(read_jsonl(Path(p) / "records.jsonl") for p in (args.baseline, args.current)))
+    print(f"{'signal':<17}{'baseline':<36}{'current':<36}{'p':>7}")
+    for s in signals:
+        print(f"{s.name:<17}{s.baseline:<36}{s.current:<36}{s.p_value:>7.4f}{'  ALERT' if s.alert else ''}")
+    alerts = [s.name for s in signals if s.alert]
+    print(f"\n{'DRIFT: ' + ', '.join(alerts) if alerts else 'No drift detected.'}")
+    return 2 if alerts else 0  # so a scheduled job or CI step fails on drift
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="crewscope", description=__doc__)
+    sub = parser.add_subparsers(required=True)
+    run = sub.add_parser("run", help="run the crew on synthetic disputes")
+    run.add_argument("--out", required=True)
+    run.add_argument("--cases", type=int, default=6)
+    run.add_argument("--seed", type=int, default=7)
+    run.add_argument("--model", default="ollama/qwen2.5:7b")
+    run.add_argument("--break-tool", action="store_true", help="duplicate search silently finds nothing")
+    run.set_defaults(func=cmd_run)
+    tr = sub.add_parser("trace", help="print one case as a timed tree")
+    tr.add_argument("run")
+    tr.add_argument("case_id")
+    tr.set_defaults(func=cmd_trace)
+    dr = sub.add_parser("drift", help="compare two runs; exit code 2 on drift")
+    dr.add_argument("baseline")
+    dr.add_argument("current")
+    dr.set_defaults(func=cmd_drift)
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

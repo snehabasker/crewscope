@@ -1,0 +1,21 @@
+{
+  "model": "ollama/qwen2.5:7b",
+  "seed": 14,
+  "tool_broken": false,
+  "cases": 48,
+  "model_accuracy": 0.7708333333333334,
+  "guarded_accuracy": 0.9166666666666666,
+  "right_decision_wrong_rule": 0.0625,
+  "wrong_refunds_proposed": 2,
+  "guard_fired": 9,
+  "accuracy_by_kind": {
+    "large": "8/8",
+    "late": "8/8",
+    "duplicate": "8/8",
+    "fraud": "8/8",
+    "fraud_authenticated": "8/8",
+    "regret": "4/8"
+  },
+  "median_latency_s": 6.345,
+  "tokens_per_case": 1842
+}
