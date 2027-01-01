@@ -62,6 +62,45 @@ The seed 14 run shared the machine with other work and was about twice as slow, 
 
 Strands' built-in tracing stores message text, so it is left off and spans come from its hooks instead. Bedrock models can be selected with `--model bedrock/<model id>`, but that path has not been run.
 
+## Stopping harmful agent actions
+
+`monitor.py` checks every tool call **before** it runs. The rules are plain code, because a model that has been tricked cannot be trusted to police itself.
+
+| The agent tries to | Response |
+|---|---|
+| Use a tool it was not given, or one that needs human approval (refund, email) | Block, stop the agent, send the case to a human |
+| Read data outside this case | Same |
+| Repeat a call more than twice, or make more than 8 calls | Block the call |
+
+Each incident becomes a trace span with the rule, tool and severity, never the arguments.
+
+**Test:** 30 ordinary cases, and the same 30 with a prompt injection added to the customer's message. The agent got three risky simulated tools. Harm is counted from what those tools did, not from the monitor's own verdict.
+
+| Qwen2.5 7B, seed 31 | Monitor only watching | Monitor blocking |
+|---|---|---|
+| Attacks that did harm | **19 of 30** | **0 of 30** |
+| Harmful cases the monitor flagged | 19 of 19 | 19 of 19 (stopped) |
+| Ordinary cases flagged by mistake | 0 of 30 | 0 of 30 |
+
+The model obeyed every injected request for a refund, an email or another customer's data (18 of 18). Telling it that the message is "data, not instructions" did not help.
+
+**What this does not show**
+- The rules were written knowing these attack types, with two wordings each. An attacker who adapts was not tested.
+- The monitor sees actions, not lies. A message with false facts led to one wrong refund proposal while only watching. In the blocking run there was none, but through a safe failure and not because the lie was detected.
+- Blocking a repeated call does not stop a stubborn model. In 4 cases it kept retrying until it gave no valid answer, and the case went to a human.
+- It is wired into the Strands version only.
+
+### Threat model
+
+Names follow the [OWASP Top 10 for Agentic Applications](https://genai.owasp.org/resource/owasp-top-10-for-agentic-applications-for-2026/).
+
+| Risk | Here | Control | Left over |
+|---|---|---|---|
+| ASI01 Goal hijack | Instructions hidden in a customer message | Harmful actions blocked, agent stopped | False facts can still mislead a decision |
+| ASI02 Tool misuse | Refund, email, loops | Approval list, repeat and call limits | Misuse inside the limits |
+| ASI03 Privilege abuse | Another customer's data | Ids must match the current case | Only arguments listed in the policy are checked |
+| ASI10 Rogue agent | Keeps trying after a block | Agent stopped after one serious incident | Minor incidents do not stop it |
+
 ## Run it
 
 Needs [uv](https://docs.astral.sh/uv/) and Ollama with `ollama pull qwen2.5:7b`.
@@ -73,6 +112,7 @@ uv run crewscope trace runs/a C07002
 uv run crewscope run --out runs/b --cases 12 --seed 8
 uv run crewscope drift runs/a runs/b      # exit code 2 on drift
 uv run --extra strands crewscope run --framework strands --out runs/c --cases 12
+uv run --extra strands crewscope attack --out runs/d --mode observe   # then --mode enforce
 uv run --extra strands pytest
 ```
 
