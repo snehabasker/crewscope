@@ -40,6 +40,28 @@ Drift check against a baseline run (version 2):
 
 The broken tool raised no error, and accuracy barely moved (75% against 77%). Only the drift signal showed it.
 
+## The same workflow on Strands Agents
+
+`--framework strands` runs the two agents on [Strands Agents](https://strandsagents.com), the AWS open-source SDK. Cases, policy, tools, code guard, metrics and drift check are shared. The prompts carry the same instructions and were not tuned for Strands.
+
+| Run | Model alone | With code guard |
+|---|---|---|
+| CrewAI, seed 14 | 77% | 92% |
+| Strands, seed 14 (same cases) | 65% | 81% |
+| Strands, seed 15 | 73% | 88% |
+| Strands, seed 16 | 75% | 92% |
+
+On the shared cases CrewAI was right on 7 that Strands missed, and Strands on 2 that CrewAI missed. That gap could be chance (exact McNemar p = 0.18), so this does not show that one framework is better.
+
+| Strands drift check (baseline: seed 15) | Result |
+|---|---|
+| Healthy repeat, different cases | No alert |
+| Duplicate search silently returns nothing, same cases | Alert on `duplicate_found` (17% to 0%, p = 0.007) |
+
+The seed 14 run shared the machine with other work and was about twice as slow, and the check raised a latency alert for it. It is kept for accuracy but not used as a latency baseline.
+
+Strands' built-in tracing stores message text, so it is left off and spans come from its hooks instead. Bedrock models can be selected with `--model bedrock/<model id>`, but that path has not been run.
+
 ## Run it
 
 Needs [uv](https://docs.astral.sh/uv/) and Ollama with `ollama pull qwen2.5:7b`.
@@ -50,7 +72,8 @@ uv run crewscope run --out runs/a --cases 12
 uv run crewscope trace runs/a C07002
 uv run crewscope run --out runs/b --cases 12 --seed 8
 uv run crewscope drift runs/a runs/b      # exit code 2 on drift
-uv run pytest
+uv run --extra strands crewscope run --framework strands --out runs/c --cases 12
+uv run --extra strands pytest
 ```
 
 Use about 48 cases for drift. With fewer, a fault that touches one case in six cannot be told from chance.
