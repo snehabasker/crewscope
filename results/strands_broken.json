@@ -1,0 +1,22 @@
+{
+  "framework": "strands",
+  "model": "ollama/qwen2.5:7b",
+  "seed": 15,
+  "tool_broken": true,
+  "cases": 48,
+  "model_accuracy": 0.7083333333333334,
+  "guarded_accuracy": 0.8125,
+  "right_decision_wrong_rule": 0.2708333333333333,
+  "wrong_refunds_proposed": 4,
+  "guard_fired": 10,
+  "accuracy_by_kind": {
+    "large": "8/8",
+    "late": "7/8",
+    "duplicate": "5/8",
+    "fraud": "8/8",
+    "fraud_authenticated": "8/8",
+    "regret": "3/8"
+  },
+  "median_latency_s": 6.231,
+  "tokens_per_case": 1546
+}

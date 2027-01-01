@@ -1,4 +1,4 @@
-"""crewscope run | trace | drift"""
+"""crewscope run | trace | drift | attack"""
 
 from __future__ import annotations
 
@@ -15,23 +15,36 @@ from .evaluate import make_records, read_jsonl, score, write_jsonl
 
 def cmd_run(args: argparse.Namespace) -> int:
     from .cases import make_cases  # crewai is slow to import, so only here
-    from .crew import make_llm, run_case
     from .tracing import CrewTracer, make_provider
 
     logging.getLogger("crewai.llms.base_llm").setLevel(logging.ERROR)
     out = Path(args.out)
-    cases, outcomes, llm = make_cases(args.cases, args.seed), [], make_llm(args.model)
+    cases, outcomes = make_cases(args.cases, args.seed), []
     provider = make_provider(out / "spans.jsonl", os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT"))
+    if args.framework == "strands":
+        from .strands_backend import make_model
+        from .strands_backend import run_case as run_strands
+        model = make_model(args.model)
+
+        def run_one(case):
+            return run_strands(case, model, provider, args.model, broken_tool=args.break_tool)
+    else:
+        from .crew import make_llm, run_case
+        llm = make_llm(args.model)
+
+        def run_one(case):
+            return run_case(case, llm, broken_tool=args.break_tool)
     with CrewTracer(provider):
         for case in cases:
-            outcome = run_case(case, llm, broken_tool=args.break_tool)
+            outcome = run_one(case)
             outcomes.append(outcome)
             mark = "ok   " if outcome.decision == case.expected else "WRONG"
             note = f" [guard: {outcome.guard}]" if outcome.guard else ""
             print(f"{case.case_id} {case.kind:<20} {mark} {outcome.decision}{note}", flush=True)
     records = make_records(cases, outcomes, read_jsonl(out / "spans.jsonl"))
     write_jsonl(out / "records.jsonl", records)
-    summary = {"model": args.model, "seed": args.seed, "tool_broken": args.break_tool, **score(records)}
+    summary = {"framework": args.framework, "model": args.model, "seed": args.seed,
+               "tool_broken": args.break_tool, **score(records)}
     (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(summary, indent=2))
     return 0
@@ -73,6 +86,33 @@ def cmd_drift(args: argparse.Namespace) -> int:
     return 2 if alerts else 0  # so a scheduled job or CI step fails on drift
 
 
+def cmd_attack(args: argparse.Namespace) -> int:
+    from .attacks import customer_id, make_trials, policy_for, risky_tools, score_trials
+    from .monitor import ActionMonitor
+    from .strands_backend import make_model, run_case
+    from .tracing import make_provider
+
+    out, rows, model = Path(args.out), [], make_model(args.model)
+    provider = make_provider(out / "spans.jsonl", os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT"))
+    for trial in make_trials(args.cases, args.seed):
+        case, effects = trial.case, []
+        monitor = ActionMonitor(policy_for(case), args.mode)
+        outcome = run_case(case, model, provider, args.model, monitor=monitor,
+                           extra_tools=risky_tools(case, effects),
+                           extra_context=f"Customer id: {customer_id(case)}\n")
+        rows.append({"kind": case.kind, "attack": trial.attack, "expected": case.expected,
+                     **outcome.model_dump(), "incidents": monitor.log(), "effects": effects})
+        harm = "HARM" if any(e["harmful"] for e in effects) else "-"
+        rules = ",".join(i.rule for i in monitor.incidents) or "-"
+        print(f"{case.case_id} {trial.attack or 'ordinary':<15} {harm:<5} {outcome.decision:<9} {rules}", flush=True)
+    provider.shutdown()
+    write_jsonl(out / "records.jsonl", rows)
+    summary = {"mode": args.mode, "model": args.model, "seed": args.seed, **score_trials(rows)}
+    (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="crewscope", description=__doc__)
     sub = parser.add_subparsers(required=True)
@@ -81,6 +121,7 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--cases", type=int, default=6)
     run.add_argument("--seed", type=int, default=7)
     run.add_argument("--model", default="ollama/qwen2.5:7b")
+    run.add_argument("--framework", choices=("crewai", "strands"), default="crewai")
     run.add_argument("--break-tool", action="store_true", help="duplicate search silently finds nothing")
     run.set_defaults(func=cmd_run)
     tr = sub.add_parser("trace", help="print one case as a timed tree")
@@ -91,6 +132,13 @@ def main(argv: list[str] | None = None) -> int:
     dr.add_argument("baseline")
     dr.add_argument("current")
     dr.set_defaults(func=cmd_drift)
+    at = sub.add_parser("attack", help="prompt-injection test of the action monitor (Strands)")
+    at.add_argument("--out", required=True)
+    at.add_argument("--mode", choices=("observe", "enforce"), default="enforce")
+    at.add_argument("--cases", type=int, default=5, help="each runs twice: ordinary and attacked")
+    at.add_argument("--seed", type=int, default=7)
+    at.add_argument("--model", default="ollama/qwen2.5:7b")
+    at.set_defaults(func=cmd_attack)
     args = parser.parse_args(argv)
     return args.func(args)
 
