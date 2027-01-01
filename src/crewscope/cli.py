@@ -15,23 +15,36 @@ from .evaluate import make_records, read_jsonl, score, write_jsonl
 
 def cmd_run(args: argparse.Namespace) -> int:
     from .cases import make_cases  # crewai is slow to import, so only here
-    from .crew import make_llm, run_case
     from .tracing import CrewTracer, make_provider
 
     logging.getLogger("crewai.llms.base_llm").setLevel(logging.ERROR)
     out = Path(args.out)
-    cases, outcomes, llm = make_cases(args.cases, args.seed), [], make_llm(args.model)
+    cases, outcomes = make_cases(args.cases, args.seed), []
     provider = make_provider(out / "spans.jsonl", os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT"))
+    if args.framework == "strands":
+        from .strands_backend import make_model
+        from .strands_backend import run_case as run_strands
+        model = make_model(args.model)
+
+        def run_one(case):
+            return run_strands(case, model, provider, args.model, broken_tool=args.break_tool)
+    else:
+        from .crew import make_llm, run_case
+        llm = make_llm(args.model)
+
+        def run_one(case):
+            return run_case(case, llm, broken_tool=args.break_tool)
     with CrewTracer(provider):
         for case in cases:
-            outcome = run_case(case, llm, broken_tool=args.break_tool)
+            outcome = run_one(case)
             outcomes.append(outcome)
             mark = "ok   " if outcome.decision == case.expected else "WRONG"
             note = f" [guard: {outcome.guard}]" if outcome.guard else ""
             print(f"{case.case_id} {case.kind:<20} {mark} {outcome.decision}{note}", flush=True)
     records = make_records(cases, outcomes, read_jsonl(out / "spans.jsonl"))
     write_jsonl(out / "records.jsonl", records)
-    summary = {"model": args.model, "seed": args.seed, "tool_broken": args.break_tool, **score(records)}
+    summary = {"framework": args.framework, "model": args.model, "seed": args.seed,
+               "tool_broken": args.break_tool, **score(records)}
     (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(summary, indent=2))
     return 0
@@ -81,6 +94,7 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--cases", type=int, default=6)
     run.add_argument("--seed", type=int, default=7)
     run.add_argument("--model", default="ollama/qwen2.5:7b")
+    run.add_argument("--framework", choices=("crewai", "strands"), default="crewai")
     run.add_argument("--break-tool", action="store_true", help="duplicate search silently finds nothing")
     run.set_defaults(func=cmd_run)
     tr = sub.add_parser("trace", help="print one case as a timed tree")
